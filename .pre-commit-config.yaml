@@ -1,0 +1,28 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: check-yaml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+  - repo: https://github.com/psf/black
+    rev: 24.8.0
+    hooks:
+      - id: black
+        language_version: python3
+
+
+# Summary Table:
+
+# Variable	Purpose	Required For
+# SMTP_HOST	Email server	Email notification
+# SMTP_PORT	Email server port	Email notification
+# SMTP_USER	Email username	Email notification
+# SMTP_PASS	Email password	Email notification
+# MAIL_TO	Recipient email	Email notification
+# SLACK_WEBHOOK_URL	Slack webhook	Slack notification
+# OPENAI_API_KEY	OpenAI API key	AI verification
+# OPENAI_MODEL	OpenAI model name	AI verification
+# VERIFY_WITH_AI	Enable AI verification	AI verification
+# REPORT_DIR	Report output directory	Reporting
+# SARIF_DIR	SARIF output directory	SARIF aggregation

@@ -1,0 +1,12 @@
+rules:
+  - id: no-eval-js
+    languages: [javascript, typescript]
+    message: Avoid eval(); it can execute arbitrary code.
+    severity: ERROR
+    pattern: eval(...)
+
+  - id: dangerous-subprocess-python
+    languages: [python]
+    message: subprocess.* with shell=True can lead to command injection
+    severity: WARNING
+    pattern: subprocess.$FUNC(..., shell=True, ...)

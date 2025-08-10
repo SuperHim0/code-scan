@@ -1,0 +1,161 @@
+stages:
+  - prepare
+  - lint
+  - sast
+  - aggregate
+  - verify  
+  - report
+  - notify
+
+variables:
+  REPORT_DIR: "reports"
+  SARIF_DIR: "$REPORT_DIR/sarif"
+  ARTIFACT_EXPIRE: "14 days"
+
+.default-artifacts: &default_artifacts
+  artifacts:
+    paths: [ $REPORT_DIR ]
+    when: always
+    expire_in: $ARTIFACT_EXPIRE
+
+# ────────────────────────────────
+# PREPARE
+# ────────────────────────────────
+prepare:
+  stage: prepare
+  image: python:3.11
+  tags: [ "docker" ]
+  script: |
+    echo "Preparing environment..."
+    mkdir -p "$SARIF_DIR"
+  <<: *default_artifacts
+  rules:
+    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# ────────────────────────────────
+# LINT (universal, any language)
+# ────────────────────────────────
+lint:
+  stage: lint
+  image: python:3.11
+  tags: [ "docker" ]
+  script: |
+    pip install pre-commit
+    pre-commit run --all-files || true
+  <<: *default_artifacts
+  needs: ["prepare"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# ────────────────────────────────
+# SAST
+# ────────────────────────────────
+sast:
+  stage: sast
+  image: returntocorp/semgrep:latest
+  tags: [ "docker" ]
+  script: |
+    semgrep --config=auto --sarif --output "$SARIF_DIR/semgrep.sarif" || true
+  <<: *default_artifacts
+  needs: ["lint"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# ────────────────────────────────
+# AGGREGATE
+# ────────────────────────────────
+aggregate:
+  stage: aggregate
+  image: node:20
+  tags: [ "docker" ]
+  script: |
+    set -e
+    mkdir -p "$SARIF_DIR"
+    npm i -g @microsoft/sarif-multitool
+    ls $SARIF_DIR/*.sarif >/dev/null 2>&1 && \
+      sarif-multitool merge "$SARIF_DIR"/*.sarif --output "$SARIF_DIR/merged_raw.sarif" || \
+      echo '{}' > "$SARIF_DIR/merged_raw.sarif"
+    apt-get update && apt-get install -y python3 python3-pip
+    python3 -m pip install --no-cache-dir -r scripts/requirements.txt
+    python3 scripts/aggregate_sarif.py \
+      --in "$SARIF_DIR/merged_raw.sarif" \
+      --out "$SARIF_DIR/merged.sarif" \
+      --summary "$REPORT_DIR/summary.json"
+  <<: *default_artifacts
+  needs: ["sast"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+verify:
+  stage: verify
+  image: python:3.11
+  tags: [ "docker" ]
+  script: |
+    pip install --no-cache-dir -r scripts/requirements.txt
+    python scripts/verify_findings.py \
+      --in "$SARIF_DIR/merged.sarif" \
+      --out "$SARIF_DIR/merged_verified.sarif" \
+      --kpis "$REPORT_DIR/verification_kpis.json"
+  <<: *default_artifacts
+  needs: ["aggregate"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# ────────────────────────────────
+# REPORT
+# ────────────────────────────────
+report:
+  stage: report
+  image: python:3.11
+  tags: [ "docker" ]
+  script: |
+    pip install --no-cache-dir -r scripts/requirements.txt
+    python scripts/generate_report.py \
+      --sarif "$SARIF_DIR/merged_verified.sarif" \
+      --summary "$REPORT_DIR/summary.json" \
+      --html "$REPORT_DIR/report.html"
+    python - <<'PY'
+from weasyprint import HTML
+HTML(filename="${REPORT_DIR}/report.html").write_pdf("${REPORT_DIR}/report.pdf")
+PY
+  <<: *default_artifacts
+  needs: ["verify"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# ────────────────────────────────
+# NOTIFY
+# ────────────────────────────────
+notify:
+  stage: notify
+  image: python:3.11
+  tags: [ "docker" ]
+  script: |
+    pip install --no-cache-dir -r scripts/requirements.txt
+    python scripts/notify_email.py \
+      --smtp-host "$SMTP_HOST" \
+      --smtp-port "${SMTP_PORT:-587}" \
+      --smtp-user "$SMTP_USER" \
+      --smtp-pass "$SMTP_PASS" \
+      --mail-from "$MAIL_FROM" \
+      --mail-to "$MAIL_TO" \
+      --subject "[${CI_PROJECT_PATH}] Report: ${CI_COMMIT_SHORT_SHA}" \
+      --body "CI Pipeline ${CI_PIPELINE_ID} completed. See attached PDF and JSON summary." \
+      --attach "$REPORT_DIR/report.pdf" \
+      --attach "$REPORT_DIR/summary.json"
+    if [ -n "$SLACK_WEBHOOK_URL" ]; then
+      python scripts/notify_slack.py \
+        --webhook "$SLACK_WEBHOOK_URL" \
+        --title "Security/Quality Report" \
+        --text "Project ${CI_PROJECT_PATH}\nPipeline ${CI_PIPELINE_ID}"
+    fi
+  <<: *default_artifacts
+  needs: ["report"]
+  rules:
+    - if: '$MAIL_TO'

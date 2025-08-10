@@ -1,0 +1,14 @@
+APPLY_FIXES: none
+DEFAULT_BRANCH: main
+REPORT_OUTPUT_FOLDER: reports
+VALIDATE_ALL_CODEBASE: false        # only changed files on MR
+PRINT_ALL_FILES: false
+DISABLE:
+  - COPYPASTE
+  - SPELL
+ENABLE:
+  - YAML
+  - JSON
+  - EDITORCONFIG
+  - DOCKERFILE
+  - BASH

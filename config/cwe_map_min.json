@@ -1,0 +1,7 @@
+{
+  "79": "CWE-79: Cross-Site Scripting (XSS)",
+  "89": "CWE-89: SQL Injection",
+  "78": "CWE-78: OS Command Injection",
+  "22": "CWE-22: Path Traversal",
+  "352": "CWE-352: Cross-Site Request Forgery (CSRF)"
+}
