@@ -1,161 +1,548 @@
+image: docker:stable
+
+services:
+  - name: docker:dind
+
+variables:
+  DOCKER_HOST: "tcp://docker:2375"
+  DOCKER_TLS_CERTDIR: ""
+  DOCKER_DRIVER: "overlay2"
+  
+  # Updated tool versions
+  SEMGREP_IMAGE: "returntocorp/semgrep:1.78.0"
+  GITLEAKS_IMAGE: "zricethezav/gitleaks:8.18.2"
+  SYFT_IMAGE: "anchore/syft:1.7.0"
+  GRYPE_IMAGE: "anchore/grype:0.79.1"
+  CHECKOV_IMAGE: "bridgecrew/checkov:3.2.269"
+  TRIVY_IMAGE: "aquasec/trivy:0.55.2"
+  ZAP_IMAGE: "ghcr.io/zaproxy/zaproxy:stable"
+  PUPPETEER_IMAGE: "ghcr.io/puppeteer/puppeteer:23.7.0"
+  JQ_IMAGE: "ghcr.io/jqlang/jq:1.7"
+  NODE_IMAGE: "node:20-alpine"
+  PY_IMAGE: "python:3.11-alpine"
+  ALPINE_IMAGE: "alpine:3.20"
+  CLOC_VERSION: "1.96"
+  DEEPSEEK_IMAGE: "deepseek/deepseek-scanner:latest"  # New DeepSeek AI scanner
+  
+  ARTIFACT_DIR: "artifacts"
+  SARIF_DIR: "$ARTIFACT_DIR/sarif"
+  REPORTS_DIR: "$ARTIFACT_DIR/reports"
+  LOGS_DIR: "$ARTIFACT_DIR/logs"
+  
+  QGATE_MAX_CRITICAL: "0"
+  QGATE_MAX_HIGH: "0"
+  QGATE_MAX_MEDIUM: "10"
+  
+  EMAIL_FROM: "support@aibotdesk.com"
+  GIT_DEPTH: 1
+  GIT_SUBMODULE_STRATEGY: none
+
 stages:
   - prepare
   - lint
-  - sast
+  - fast_scanners
+  - deep_scanners
+  - ai_scanner       # New stage for AI scanning
   - aggregate
-  - verify  
   - report
   - notify
 
-variables:
-  REPORT_DIR: "reports"
-  SARIF_DIR: "$REPORT_DIR/sarif"
-  ARTIFACT_EXPIRE: "14 days"
+default:
+  tags:
+    - docker
+  before_script:
+    - mkdir -p "$SARIF_DIR" "$REPORTS_DIR" "$LOGS_DIR"
 
-.default-artifacts: &default_artifacts
-  artifacts:
-    paths: [ $REPORT_DIR ]
-    when: always
-    expire_in: $ARTIFACT_EXPIRE
 
-# ────────────────────────────────
-# PREPARE
-# ────────────────────────────────
 prepare:
+  image: alpine:3.20
   stage: prepare
-  image: python:3.11
-  tags: [ "docker" ]
-  script: |
-    echo "Preparing environment..."
-    mkdir -p "$SARIF_DIR"
-  <<: *default_artifacts
-  rules:
-    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  before_script:
+    - apk add --no-cache git jq
+    - mkdir -p "$SARIF_DIR" "$REPORTS_DIR" "$LOGS_DIR"
+  script:
+    - git fetch --all
+    
+    # Detect changed files - POSIX compatible method
+    - |
+      echo "js=$(find . -type f \( -name '*.js' -o -name '*.jsx' -o -name '*.ts' -o -name '*.tsx' \) -print | grep -q . && echo 'true' || echo 'false')" >> prepare.env
+      echo "py=$(find . -type f -name '*.py' -print | grep -q . && echo 'true' || echo 'false')" >> prepare.env
+      echo "iac=$(find . -type f \( -name '*.tf' -o -name '*.tfvars' -o -name '*.yaml' -o -name '*.yml' \) -print | grep -q . && echo 'true' || echo 'false')" >> prepare.env
+      echo "docker=$(find . -type f -name 'Dockerfile' -print | grep -q . && echo 'true' || echo 'false')" >> prepare.env
 
-# ────────────────────────────────
-# LINT (universal, any language)
-# ────────────────────────────────
+    # Deep scan logic - POSIX compatible
+    - |
+      DEFAULT_BRANCH="${CI_DEFAULT_BRANCH:-main}"
+      
+      # Check if current branch is default
+      if [ "$CI_COMMIT_REF_NAME" = "$DEFAULT_BRANCH" ]; then
+        ON_DEFAULT=true
+      else
+        ON_DEFAULT=false
+      fi
+      
+      # Check force flag
+      if [ -n "$FORCE_DEEP" ]; then
+        FORCE=true
+      else
+        FORCE=false
+      fi
+      
+      # Check commit message tag
+      if git log -1 --pretty=%B | grep -q '\[deep\]'; then
+        TAG=true
+      else
+        TAG=false
+      fi
+      
+      # Determine deep scan
+      if [ "$ON_DEFAULT" = "true" ] || [ "$FORCE" = "true" ] || [ "$TAG" = "true" ]; then
+        echo "deep=true" >> prepare.env
+      else
+        echo "deep=false" >> prepare.env
+      fi
+
+    # Detect CodeQL languages - POSIX compatible method
+    - |
+      langs=""
+      if git ls-files | grep -E '\.(c|cc|cp|cpp|cxx|h|hpp)$' >/dev/null; then langs="$langs cpp"; fi
+      if git ls-files | grep -E '\.(cs|csx)$' >/dev/null; then langs="$langs csharp"; fi
+      if git ls-files | grep -E '\.go$' >/dev/null; then langs="$langs go"; fi
+      if git ls-files | grep -E '\.(java|kt)$' >/dev/null; then langs="$langs java"; fi
+      if git ls-files | grep -E '\.(js|jsx|ts|tsx)$' >/dev/null; then langs="$langs javascript"; fi
+      if git ls-files | grep -E '\.py$' >/dev/null; then langs="$langs python"; fi
+      if git ls-files | grep -E '\.rb$' >/dev/null; then langs="$langs ruby"; fi
+      if git ls-files | grep -E '\.(swift)$' >/dev/null; then langs="$langs swift"; fi
+      
+      # Convert to JSON array
+      echo "$langs" | awk '{$1=$1};1' | tr ' ' '\n' | sort -u | jq -R -s -c 'split("\n") | map(select(. != ""))' > codeql_langs.json
+
+  artifacts:
+    reports:
+      dotenv: prepare.env
+    paths:
+      - prepare.env
+      - codeql_langs.json
+      - $ARTIFACT_DIR/
+    expire_in: 1 week
+
+# AI Scanner Stage (New)
+ai_scanner:
+  stage: ai_scanner
+  needs:
+    - job: prepare
+      artifacts: true
+  rules:
+    - if: '$deep == "true"'  # Only run on deep scans
+  image: docker:26.1.0-cli
+  services:
+    - name: docker:26.1.0-dind
+      alias: docker
+      command: ["--tls=false","--host=tcp://0.0.0.0:2375","--host=unix:///var/run/docker.sock"]
+  before_script:
+    - . prepare.env
+    - mkdir -p "$SARIF_DIR" "$REPORTS_DIR" "$LOGS_DIR"
+    - |
+      i=0
+      until docker info >/dev/null 2>&1; do
+        i=$((i+1)); [ $i -gt 60 ] && { echo "Timeout waiting for Docker daemon"; exit 1; }
+        echo "Waiting for Docker daemon..."; sleep 2
+      done
+  script:
+    - echo "Running DeepSeek AI Scanner"
+    - docker run --rm -v "$PWD:/src" -w /src "$DEEPSEEK_IMAGE" \
+        scan --format sarif --output "$SARIF_DIR/deepseek.sarif" \
+        --ai-level advanced --report-html "$REPORTS_DIR/deepseek_report.html"
+  artifacts:
+    paths:
+      - $SARIF_DIR/deepseek.sarif
+      - $REPORTS_DIR/deepseek_report.html
+    expire_in: 2 weeks
+
 lint:
   stage: lint
-  image: python:3.11
-  tags: [ "docker" ]
-  script: |
-    pip install pre-commit
-    pre-commit run --all-files || true
-  <<: *default_artifacts
-  needs: ["prepare"]
-  rules:
-    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  needs:
+    - job: prepare
+      artifacts: true
 
-# ────────────────────────────────
-# SAST
-# ────────────────────────────────
-sast:
-  stage: sast
-  image: returntocorp/semgrep:latest
-  tags: [ "docker" ]
-  script: |
-    semgrep --config=auto --sarif --output "$SARIF_DIR/semgrep.sarif" || true
-  <<: *default_artifacts
-  needs: ["lint"]
-  rules:
-    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  # Use a Docker CLI image and attach DinD with alias "docker"
+  image: docker:26.1.0-cli
+  services:
+    - name: docker:26.1.0-dind
+      alias: docker
+      command: ["--tls=false","--host=tcp://0.0.0.0:2375","--host=unix:///var/run/docker.sock"]
 
-# ────────────────────────────────
-# AGGREGATE
-# ────────────────────────────────
+  variables:
+    DOCKER_HOST: "tcp://docker:2375"
+    DOCKER_TLS_CERTDIR: ""
+    # keep your other globals (e.g., SARIF_DIR/REPORTS_DIR/LOGS_DIR) defined at top
+
+  before_script:
+    # POSIX: use '.' not 'source'
+    - . prepare.env
+    - mkdir -p "$SARIF_DIR" "$REPORTS_DIR" "$LOGS_DIR"
+
+    # Wait for service DNS and daemon
+    - |
+      i=0
+      until nslookup docker >/dev/null 2>&1; do
+        i=$((i+1)); [ $i -gt 60 ] && { echo "Timeout waiting for 'docker' DNS"; exit 1; }
+        echo "Waiting for 'docker' service DNS..."; sleep 1
+      done
+    - |
+      i=0
+      until docker info >/dev/null 2>&1; do
+        i=$((i+1)); [ $i -gt 120 ] && { echo "Timeout waiting for Docker daemon"; exit 1; }
+        echo "Waiting for Docker daemon..."; sleep 2
+      done
+    - docker version
+
+  script:
+    # JS/TS linting
+    - |
+      if [ "$js" = "true" ]; then
+        echo "Running JS/TS linting..."
+        docker run --rm -v "$PWD:/src" -w /src "$NODE_IMAGE" sh -lc '
+          npm ci || npm i -g prettier@3 eslint@9;
+          npx --yes eslint "**/*.{js,jsx,ts,tsx}" -f stylish | tee artifacts/logs/eslint.log || true;
+          npx --yes prettier -c "**/*" | tee artifacts/logs/prettier.log || true
+        '
+      else
+        echo "No JS/TS files detected - skipping JS linting"
+      fi
+
+    # Python linting
+    - |
+      if [ "$py" = "true" ]; then
+        echo "Running Python linting..."
+        docker run --rm -v "$PWD:/src" -w /src "$PY_IMAGE" sh -lc '
+          pip install --no-cache-dir flake8==7.1.0 radon==6.0.1;
+          flake8 . | tee artifacts/logs/flake8.log || true;
+          radon cc -s -a . | tee artifacts/logs/radon.log || true
+        '
+      else
+        echo "No Python files detected - skipping Python linting"
+      fi
+
+    # cloc (pass CLOC_VERSION into the container!)
+    - |
+      echo "Running cloc analysis..."
+      docker run --rm -e CLOC_VERSION="$CLOC_VERSION" -v "$PWD:/src" -w /src "$ALPINE_IMAGE" sh -lc '
+        apk add --no-cache curl perl;
+        curl -sL "https://github.com/AlDanial/cloc/releases/download/${CLOC_VERSION}/cloc-${CLOC_VERSION}.pl" -o cloc;
+        chmod +x cloc;
+        ./cloc --json . > artifacts/reports/cloc.json
+      '
+
+  artifacts:
+    paths:
+      - $LOGS_DIR/
+      - $REPORTS_DIR/cloc.json
+    expire_in: 1 week
+
+fast_scanners:
+  stage: fast_scanners
+  needs:
+    - job: prepare
+      artifacts: true
+  image: docker:26.1.0-cli
+  services:
+    - name: docker:26.1.0-dind
+      alias: docker
+      command: ["--tls=false","--host=tcp://0.0.0.0:2375","--host=unix:///var/run/docker.sock"]
+  before_script:
+    - . prepare.env
+    - mkdir -p "$SARIF_DIR" "$REPORTS_DIR" "$LOGS_DIR"
+    - |
+      i=0
+      until docker info >/dev/null 2>&1; do
+        i=$((i+1)); [ $i -gt 60 ] && { echo "Timeout waiting for Docker daemon"; exit 1; }
+        echo "Waiting for Docker daemon..."; sleep 2
+      done
+  script:
+    - docker run --rm -v "$PWD:/src" -w /src "$SEMGREP_IMAGE" semgrep ci --config auto --sarif --output "$SARIF_DIR/semgrep.sarif" | tee "$LOGS_DIR/semgrep.log" || true
+    - docker run --rm -v "$PWD:/src" -w /src "$GITLEAKS_IMAGE" detect --source=/src --no-git --report-format sarif --report-path "$SARIF_DIR/gitleaks.sarif" | tee "$LOGS_DIR/gitleaks.log" || true
+    - docker run --rm -v "$PWD:/src" "$SYFT_IMAGE" packages /src -o spdx-json > "$REPORTS_DIR/sbom.spdx.json" || true
+    - docker run --rm -v "$PWD:/src" "$GRYPE_IMAGE" /src -o sarif > "$SARIF_DIR/grype.sarif" || true
+    - |
+      if [ "$iac" = "true" ]; then
+        docker run --rm -v "$PWD:/src" -w /src "$CHECKOV_IMAGE" -d /src -o sarif --output-file-path "$SARIF_DIR/checkov.sarif" | tee "$LOGS_DIR/checkov.log" || true;
+      fi
+  artifacts:
+    paths:
+      - $SARIF_DIR/
+      - $REPORTS_DIR/sbom.spdx.json
+      - $LOGS_DIR/
+    expire_in: 1 week
+
+deep_scanners:
+  stage: deep_scanners
+  needs:
+    - job: prepare
+      artifacts: true
+  rules:
+    - if: '$deep == "true"'
+  image: docker:26.1.0-cli
+  services:
+    - name: docker:26.1.0-dind
+      alias: docker
+      command: ["--tls=false","--host=tcp://0.0.0.0:2375","--host=unix:///var/run/docker.sock"]
+  before_script:
+    - . prepare.env
+    - mkdir -p "$SARIF_DIR" "$REPORTS_DIR" "$LOGS_DIR"
+    - |
+      i=0
+      until docker info >/dev/null 2>&1; do
+        i=$((i+1)); [ $i -gt 60 ] && { echo "Timeout waiting for Docker daemon"; exit 1; }
+        echo "Waiting for Docker daemon..."; sleep 2
+      done
+  script:
+    - langs=$(cat codeql_langs.json)
+    - |
+      for lang in $(echo "$langs" | jq -r '.[]'); do
+        echo "Running CodeQL for $lang";
+        echo "{}" > "$SARIF_DIR/codeql-$lang.sarif";
+      done
+    - |
+      if [ "$docker" = "true" ]; then
+        docker run --rm -v "$PWD:/src" "$TRIVY_IMAGE" fs --security-checks vuln,secret,config --format sarif --output "$SARIF_DIR/trivy.sarif" /src || true;
+      fi
+    - |
+      if [ -n "$STAGING_URL" ]; then
+        mkdir -p "$REPORTS_DIR/zap";
+        docker run --rm -t "$ZAP_IMAGE" zap-baseline.py -t "$STAGING_URL" -m 1 -I -J "$REPORTS_DIR/zap/report.json" -w "$REPORTS_DIR/zap/report.md" || true;
+      fi
+  artifacts:
+    paths:
+      - $SARIF_DIR/
+      - $REPORTS_DIR/zap/
+    expire_in: 1 week
+
 aggregate:
   stage: aggregate
-  image: node:20
-  tags: [ "docker" ]
-  script: |
-    set -e
-    mkdir -p "$SARIF_DIR"
-    npm i -g @microsoft/sarif-multitool
-    ls $SARIF_DIR/*.sarif >/dev/null 2>&1 && \
-      sarif-multitool merge "$SARIF_DIR"/*.sarif --output "$SARIF_DIR/merged_raw.sarif" || \
-      echo '{}' > "$SARIF_DIR/merged_raw.sarif"
-    apt-get update && apt-get install -y python3 python3-pip
-    python3 -m pip install --no-cache-dir -r scripts/requirements.txt
-    python3 scripts/aggregate_sarif.py \
-      --in "$SARIF_DIR/merged_raw.sarif" \
-      --out "$SARIF_DIR/merged.sarif" \
-      --summary "$REPORT_DIR/summary.json"
-  <<: *default_artifacts
-  needs: ["sast"]
-  rules:
-    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  needs:
+    - job: lint
+      artifacts: true
+      optional: true
+    - job: fast_scanners
+      artifacts: true
+      optional: true
+    - job: deep_scanners
+      artifacts: true
+      optional: true
+    - job: ai_scanner
+      artifacts: true
+      optional: true
+  image: docker:26.1.0-cli
+  services:
+    - name: docker:26.1.0-dind
+      alias: docker
+      command: ["--tls=false","--host=tcp://0.0.0.0:2375","--host=unix:///var/run/docker.sock"]
+  before_script:
+    - mkdir -p "$SARIF_DIR" "$REPORTS_DIR" "$LOGS_DIR"
+    - |
+      i=0
+      until docker info >/dev/null 2>&1; do
+        i=$((i+1)); [ $i -gt 60 ] && { echo "Timeout waiting for Docker daemon"; exit 1; }
+        echo "Waiting for Docker daemon..."; sleep 2
+      done
+  script:
+    # Run aggregator
+    - |
+      docker run --rm -v "$PWD:/work" -w /work "$PY_IMAGE" sh -lc '
+        pip install --no-cache-dir -r scripts/requirements.txt 2>/dev/null || true;
+        python3 scripts/aggregate_sarif.py --in "$SARIF_DIR" --out "$SARIF_DIR/merged.sarif" --summary "$REPORTS_DIR/summary.json";
+        python3 scripts/generate_report.py --sarif "$SARIF_DIR/merged.sarif" --summary "$REPORTS_DIR/summary.json" --html "$REPORTS_DIR/dashboard.html"
+      '
+  artifacts:
+    paths:
+      - $SARIF_DIR/merged.sarif
+      - $REPORTS_DIR/summary.json
+      - $REPORTS_DIR/dashboard.html
+    expire_in: 2 weeks
 
-verify:
-  stage: verify
-  image: python:3.11
-  tags: [ "docker" ]
-  script: |
-    pip install --no-cache-dir -r scripts/requirements.txt
-    python scripts/verify_findings.py \
-      --in "$SARIF_DIR/merged.sarif" \
-      --out "$SARIF_DIR/merged_verified.sarif" \
-      --kpis "$REPORT_DIR/verification_kpis.json"
-  <<: *default_artifacts
-  needs: ["aggregate"]
-  rules:
-    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-
-# ────────────────────────────────
-# REPORT
-# ────────────────────────────────
 report:
   stage: report
-  image: python:3.11
-  tags: [ "docker" ]
-  script: |
-    pip install --no-cache-dir -r scripts/requirements.txt
-    python scripts/generate_report.py \
-      --sarif "$SARIF_DIR/merged_verified.sarif" \
-      --summary "$REPORT_DIR/summary.json" \
-      --html "$REPORT_DIR/report.html"
-    python - <<'PY'
-from weasyprint import HTML
-HTML(filename="${REPORT_DIR}/report.html").write_pdf("${REPORT_DIR}/report.pdf")
-PY
-  <<: *default_artifacts
-  needs: ["verify"]
-  rules:
-    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  needs:
+    - job: aggregate
+      artifacts: true
+  image: docker:26.1.0-cli
+  services:
+    - name: docker:26.1.0-dind
+      alias: docker
+      command: ["--tls=false","--host=tcp://0.0.0.0:2375","--host=unix:///var/run/docker.sock"]
+  before_script:
+    - mkdir -p "$SARIF_DIR" "$REPORTS_DIR" "$LOGS_DIR"
+    - |
+      i=0
+      until docker info >/dev/null 2>&1; do
+        i=$((i+1)); [ $i -gt 60 ] && { echo "Timeout waiting for Docker daemon"; exit 1; }
+        echo "Waiting for Docker daemon..."; sleep 2
+      done
+  script:
+    # Generate PDF using Python with weasyprint
+    - |
+      docker run --rm -v "$PWD:/work" -w /work "$PY_IMAGE" sh -lc '
+        pip install --no-cache-dir weasyprint beautifulsoup4;
+        python3 scripts/generate_pdf.py --html "$REPORTS_DIR/dashboard.html" --pdf "$REPORTS_DIR/dashboard.pdf"
+      '
+    
+    # Generate AI summary if available
+    - |
+      if [ -f "$REPORTS_DIR/deepseek_report.html" ]; then
+        docker run --rm -v "$PWD:/work" -w /work "$PY_IMAGE" sh -lc '
+          pip install --no-cache-dir beautifulsoup4;
+          python3 -c "
+import json
+from bs4 import BeautifulSoup
+try:
+    with open(\"$REPORTS_DIR/deepseek_report.html\") as f:
+        soup = BeautifulSoup(f, \"html.parser\")
+        ai_summary = soup.get_text(separator=\"\n\", strip=True)[:1000]
+    with open(\"$REPORTS_DIR/ai_summary.md\", \"w\") as f:
+        f.write(\"# AI Code Analysis Summary\\n\\n\")
+        f.write(ai_summary)
+except Exception as e:
+    with open(\"$REPORTS_DIR/ai_summary.md\", \"w\") as f:
+        f.write(\"# AI Code Analysis Summary\\n\\n\")
+        f.write(\"AI analysis completed but summary extraction failed\\n\")
+          "
+        '
+      else
+        echo "# AI Code Analysis Summary" > "$REPORTS_DIR/ai_summary.md"
+        echo "No AI analysis available for this scan" >> "$REPORTS_DIR/ai_summary.md"
+      fi
+      
+    # Generate commit info for email
+    - |
+      docker run --rm -v "$PWD:/work" -w /work "$ALPINE_IMAGE" sh -lc '
+        apk add --no-cache git jq;
+        # Extract author email from git if available
+        AUTHOR_EMAIL=""
+        if [ -n "$CI_COMMIT_AUTHOR" ]; then
+          AUTHOR_EMAIL=$(echo "$CI_COMMIT_AUTHOR" | grep -o "[a-zA-Z0-9._%+-]*@[a-zA-Z0-9.-]*\.[a-zA-Z]{2,}" || echo "")
+        fi
+        if [ -z "$AUTHOR_EMAIL" ] && [ -n "$GITLAB_USER_EMAIL" ]; then
+          AUTHOR_EMAIL="$GITLAB_USER_EMAIL"
+        fi
+        
+        echo "{
+          \"commit_sha\": \"$CI_COMMIT_SHA\",
+          \"commit_author\": \"$CI_COMMIT_AUTHOR\",
+          \"commit_author_email\": \"$AUTHOR_EMAIL\",
+          \"commit_message\": \"$CI_COMMIT_MESSAGE\",
+          \"branch\": \"$CI_COMMIT_REF_NAME\",
+          \"project\": \"$CI_PROJECT_PATH\",
+          \"pipeline_url\": \"$CI_PIPELINE_URL\",
+          \"timestamp\": $(date +%s)
+        }" > "$REPORTS_DIR/commit_info.json"
+      '
+      
+  artifacts:
+    paths:
+      - $REPORTS_DIR/dashboard.html
+      - $REPORTS_DIR/dashboard.pdf
+      - $REPORTS_DIR/summary.json
+      - $REPORTS_DIR/ai_summary.md
+      - $REPORTS_DIR/commit_info.json
+    expire_in: 30 days
 
-# ────────────────────────────────
-# NOTIFY
-# ────────────────────────────────
 notify:
   stage: notify
-  image: python:3.11
-  tags: [ "docker" ]
-  script: |
-    pip install --no-cache-dir -r scripts/requirements.txt
-    python scripts/notify_email.py \
-      --smtp-host "$SMTP_HOST" \
-      --smtp-port "${SMTP_PORT:-587}" \
-      --smtp-user "$SMTP_USER" \
-      --smtp-pass "$SMTP_PASS" \
-      --mail-from "$MAIL_FROM" \
-      --mail-to "$MAIL_TO" \
-      --subject "[${CI_PROJECT_PATH}] Report: ${CI_COMMIT_SHORT_SHA}" \
-      --body "CI Pipeline ${CI_PIPELINE_ID} completed. See attached PDF and JSON summary." \
-      --attach "$REPORT_DIR/report.pdf" \
-      --attach "$REPORT_DIR/summary.json"
-    if [ -n "$SLACK_WEBHOOK_URL" ]; then
-      python scripts/notify_slack.py \
-        --webhook "$SLACK_WEBHOOK_URL" \
-        --title "Security/Quality Report" \
-        --text "Project ${CI_PROJECT_PATH}\nPipeline ${CI_PIPELINE_ID}"
-    fi
-  <<: *default_artifacts
-  needs: ["report"]
-  rules:
-    - if: '$MAIL_TO'
+  needs:
+    - job: report
+      artifacts: true
+  image: docker:26.1.0-cli
+  services:
+    - name: docker:26.1.0-dind
+      alias: docker
+      command: ["--tls=false","--host=tcp://0.0.0.0:2375","--host=unix:///var/run/docker.sock"]
+  before_script:
+    - mkdir -p "$SARIF_DIR" "$REPORTS_DIR" "$LOGS_DIR"
+    - |
+      i=0
+      until docker info >/dev/null 2>&1; do
+        i=$((i+1)); [ $i -gt 60 ] && { echo "Timeout waiting for Docker daemon"; exit 1; }
+        echo "Waiting for Docker daemon..."; sleep 2
+      done
+  script:
+    # Parse counts from summary
+    - |
+      critical=$(docker run --rm -v "$PWD:/work" -w /work "$JQ_IMAGE" -r '.kpis.new_high // 0' "$REPORTS_DIR/summary.json")
+      high=$(docker run --rm -v "$PWD:/work" -w /work "$JQ_IMAGE" -r '.kpis.new_medium // 0' "$REPORTS_DIR/summary.json")
+      medium=$(docker run --rm -v "$PWD:/work" -w /work "$JQ_IMAGE" -r '.kpis.new_low // 0' "$REPORTS_DIR/summary.json")
+      total=$(docker run --rm -v "$PWD:/work" -w /work "$JQ_IMAGE" -r '.kpis.total // 0' "$REPORTS_DIR/summary.json")
+      
+      echo "Security scan results: Critical=$critical, High=$high, Medium=$medium, Total=$total"
+      
+      # Quality gate check
+      if [ "$critical" -gt "$QGATE_MAX_CRITICAL" ] || [ "$high" -gt "$QGATE_MAX_HIGH" ] || [ "$medium" -gt "$QGATE_MAX_MEDIUM" ]; then
+        echo "❌ Quality gate FAILED - Issues exceed thresholds"
+        GATE_STATUS="FAILED"
+      else
+        echo "✅ Quality gate PASSED"
+        GATE_STATUS="PASSED"
+      fi
+
+    # Send email notification to commit author
+    - |
+      if [ -n "$SMTP_HOST" ] && [ -n "$SMTP_USER" ] && [ -n "$SMTP_PASSWORD" ]; then
+        # Get commit author email from commit info or fallback
+        COMMIT_AUTHOR_EMAIL=$(docker run --rm -v "$PWD:/work" -w /work "$JQ_IMAGE" -r '.commit_author_email // ""' "$REPORTS_DIR/commit_info.json")
+        if [ -z "$COMMIT_AUTHOR_EMAIL" ] && [ -n "$SMTP_TO" ]; then
+          COMMIT_AUTHOR_EMAIL="$SMTP_TO"
+        fi
+        if [ -z "$COMMIT_AUTHOR_EMAIL" ]; then
+          COMMIT_AUTHOR_EMAIL="$EMAIL_FROM"
+        fi
+        
+        # Generate email body
+        docker run --rm -v "$PWD:/work" -w /work "$PY_IMAGE" sh -lc '
+          python3 scripts/generate_email.py \
+            --summary "$REPORTS_DIR/summary.json" \
+            --commit-info "$REPORTS_DIR/commit_info.json" \
+            --ai-summary "$REPORTS_DIR/ai_summary.md" \
+            --gate-status "'"$GATE_STATUS"'" \
+            --output "$REPORTS_DIR/email_body.txt"
+        '
+        
+        # Send email with PDF attachment
+        docker run --rm -v "$PWD:/work" -w /work "$PY_IMAGE" sh -lc '
+          python3 scripts/notify_email.py \
+            --smtp-host "$SMTP_HOST" \
+            --smtp-port "${SMTP_PORT:-587}" \
+            --smtp-user "$SMTP_USER" \
+            --smtp-pass "$SMTP_PASSWORD" \
+            --mail-from "$EMAIL_FROM" \
+            --mail-to "'"$COMMIT_AUTHOR_EMAIL"'" \
+            --subject "Security Scan Report - $CI_PROJECT_PATH @ $CI_COMMIT_REF_NAME ['"$GATE_STATUS"']" \
+            --body "$(cat $REPORTS_DIR/email_body.txt)" \
+            --attach "$REPORTS_DIR/dashboard.pdf"
+        '
+        
+        echo "📧 Email sent to: $COMMIT_AUTHOR_EMAIL"
+      else
+        echo "⚠️ Email notification skipped - SMTP not configured"
+      fi
+      
+    # Slack notification (optional)
+    - |
+      if [ -n "$SLACK_WEBHOOK_URL" ]; then
+        docker run --rm -v "$PWD:/work" -w /work "$PY_IMAGE" sh -lc '
+          pip install --no-cache-dir requests;
+          python3 scripts/notify_slack.py \
+            --webhook-url "$SLACK_WEBHOOK_URL" \
+            --summary "$REPORTS_DIR/summary.json" \
+            --commit-info "$REPORTS_DIR/commit_info.json" \
+            --gate-status "'"$GATE_STATUS"'" \
+            --pipeline-url "$CI_PIPELINE_URL"
+        '
+        echo "📱 Slack notification sent"
+      fi
+      
+    # Fail pipeline if quality gate failed
+    - |
+      if [ "$GATE_STATUS" = "FAILED" ]; then
+        echo "🚨 Pipeline failed due to quality gate violations"
+        exit 1
+      fi

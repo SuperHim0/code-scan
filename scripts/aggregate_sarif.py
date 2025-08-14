@@ -61,16 +61,34 @@ def summarize(sarif):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--in", dest="infile", required=True)
-    ap.add_argument("--out", dest="outfile", required=True)
-    ap.add_argument("--summary", dest="summary", required=True)
+    ap.add_argument("--in", dest="indir", required=True, help="Input directory containing SARIF files")
+    ap.add_argument("--out", dest="outfile", required=True, help="Output merged SARIF file")
+    ap.add_argument("--summary", dest="summary", required=True, help="Output summary JSON file")
     args = ap.parse_args()
 
     global CWE_MAP, OWASP_MAP
     CWE_MAP = load_json("config/cwe_map_min.json")
     OWASP_MAP = load_json("config/owasp_top10_2021.json")
 
-    sarif = load_json(args.infile) or {"version":"2.1.0","runs":[{"results":[]}]}  # SARIF 2.1.0 :contentReference[oaicite:5]{index=5}
+    # Merge multiple SARIF files from directory
+    merged_sarif = {"version":"2.1.0","runs":[]}
+    sarif_dir = pathlib.Path(args.indir)
+    
+    if sarif_dir.exists():
+        for sarif_file in sarif_dir.glob("*.sarif"):
+            try:
+                sarif_data = load_json(sarif_file)
+                if sarif_data and "runs" in sarif_data:
+                    merged_sarif["runs"].extend(sarif_data["runs"])
+                    print(f"Merged: {sarif_file.name}")
+            except Exception as e:
+                print(f"Warning: Failed to load {sarif_file}: {e}")
+    
+    # If no SARIF files found, create empty structure
+    if not merged_sarif["runs"]:
+        merged_sarif["runs"] = [{"results":[]}]
+    
+    sarif = merged_sarif
     new_runs = []
     for run in sarif.get("runs") or []:
         dedup = {}
